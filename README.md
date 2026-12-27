@@ -1,8 +1,10 @@
+![Crux](docs/banner.png)
+
 # Crux
 
 **Find the assumption that changes the answer.**
 
-![Hermes Crux — Flip the Decision launch illustration](docs/branding/crux-flip-the-decision.png)
+[Flip the Decision launch illustration](docs/branding/crux-flip-the-decision.png)
 
 *Launch artwork. The actual Crux interface is shown below.*
 
