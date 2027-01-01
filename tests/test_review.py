@@ -3,7 +3,8 @@
 Uses the real ASGI router, SQLite and Hermes profile storage when the Hermes
 runtime is available. This is not an authentication or live-Desktop proof.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib
@@ -12,17 +13,25 @@ import json
 from pathlib import Path
 import re
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
-plugin = importlib.import_module(ROOT.name)
+engine_spec = importlib.util.spec_from_file_location('crux_engine', ROOT / 'crux_engine.py')
+engine = importlib.util.module_from_spec(engine_spec)
+engine_spec.loader.exec_module(engine)
+HAS_SDK = importlib.util.find_spec('hermes_sdk') is not None
+if HAS_SDK:
+    from hermes_sdk.testing import FakeServices, TestHost
+    from hermes_sdk.tools import ArgumentError
+
+    plugin = importlib.import_module(ROOT.name).plugin
+
+active_services = ContextVar('crux_review_services')
 
 try:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 except ImportError:
     TestClient = None
 
@@ -35,32 +44,32 @@ def api_module():
 
 
 @contextmanager
-def profile(path):
-    token = set_hermes_home_override(path)
+def profile(services):
+    token = active_services.set(services)
     try:
         yield
     finally:
-        reset_hermes_home_override(token)
+        active_services.reset(token)
 
 
-@unittest.skipUnless(TestClient is not None, 'REST review requires the Hermes FastAPI/httpx runtime')
+@unittest.skipUnless(HAS_SDK and TestClient is not None, 'REST review requires the Hermes FastAPI/httpx runtime')
 class IndependentRESTReview(unittest.TestCase):
     def setUp(self):
-        self.scratch = tempfile.TemporaryDirectory(prefix='crux-review-')
-        self.home = Path(self.scratch.name) / 'first'
-        self.other = Path(self.scratch.name) / 'second'
-        self.scope = profile(self.home)
-        self.scope.__enter__()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.first_host = stack.enter_context(TestHost(plugin, services=FakeServices()))
+        self.other_host = stack.enter_context(TestHost(plugin, services=FakeServices()))
+        self.home = self.first_host.services.to_services()
+        self.other = self.other_host.services.to_services()
+        stack.enter_context(profile(self.home))
         self.api = api_module()
         app = FastAPI()
-        app.include_router(self.api.router, prefix='/crux')
+        app.include_router(self.api.build_router(active_services.get), prefix='/crux')
         self.client = TestClient(app)
         self.fixture = json.loads((ROOT / 'examples/project-delivery.json').read_text())
 
     def tearDown(self):
         self.client.close()
-        self.scope.__exit__(None, None, None)
-        self.scratch.cleanup()
 
     def create(self, raw=None):
         response = self.client.post('/crux/studies', json={'study': self.fixture if raw is None else raw})
@@ -138,26 +147,27 @@ class IndependentRESTReview(unittest.TestCase):
         self.assertEqual(len(self.client.get('/crux/studies').json()['studies']), 1)
 
     def test_tool_writes_and_rest_reads_share_real_profile_storage(self):
-        result = json.loads(plugin.json_handler(plugin.create)({'study': self.fixture}))
+        result = json.loads(self.first_host.call_tool('crux_create', {'study': self.fixture}))
         self.assertNotIn('error', result, result)
         sid = result['study']['id']
         response = self.client.get(f'/crux/studies/{sid}')
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()['study'], result['study'])
         rest = self.create()
-        from_tool = json.loads(plugin.json_handler(plugin.inspect)({'study_id': rest['study']['id']}))
+        from_tool = json.loads(self.first_host.call_tool('crux_inspect', {'study_id': rest['study']['id']}))
         self.assertEqual(from_tool['study'], rest['study'])
 
     def test_concurrent_profile_writers_cannot_cross_contaminate_models(self):
         def writer(index):
-            home = self.home if index % 2 == 0 else self.other
+            host = self.first_host if index % 2 == 0 else self.other_host
+            home = host.services.to_services()
             with profile(home):
                 raw = copy.deepcopy(self.fixture)
                 raw['title'] = f'Worker {index}'
-                created = plugin.store.create(plugin.engine.validate_study(raw))
+                created = json.loads(host.call_tool('crux_create', {'study': raw}))
                 sid = created['study']['id']
-                result = plugin.snapshot({'study_id': sid, 'label': f'Snapshot {index}',
-                                          'values': {'scope': 16 + index}})
+                result = json.loads(host.call_tool('crux_snapshot', {'study_id': sid, 'label': f'Snapshot {index}',
+                                                                      'values': {'scope': 16 + index}}))
                 return index, sid, result['id']
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(writer, range(8)))
@@ -238,38 +248,32 @@ class ToolSkillContractReview(unittest.TestCase):
     def test_skill_complete_example_is_loadable_and_numbers_are_correct(self):
         skill = (ROOT / 'skills/decision-lab/SKILL.md').read_text()
         raw = json.loads(re.search(r'```json\n(.*?)\n```', skill, re.S).group(1))
-        study = plugin.engine.validate_study(raw)
-        at_tie = plugin.engine.evaluate(study, {'values': {'volume': 250}, 'axis': 'volume'})
+        study = engine.validate_study(raw)
+        at_tie = engine.evaluate(study, {'values': {'volume': 250}, 'axis': 'volume'})
         self.assertCountEqual(at_tie['point']['winner_ids'], ['flex', 'reserved'])
         self.assertTrue(all(row['metrics']['cost'] == 125 for row in at_tie['point']['rankings']))
-        self.assertEqual(plugin.engine.evaluate(study, {'values': {'volume': 249}})['point']['winner_ids'], ['flex'])
-        self.assertEqual(plugin.engine.evaluate(study, {'values': {'volume': 251}})['point']['winner_ids'], ['reserved'])
+        self.assertEqual(engine.evaluate(study, {'values': {'volume': 249}})['point']['winner_ids'], ['flex'])
+        self.assertEqual(engine.evaluate(study, {'values': {'volume': 251}})['point']['winner_ids'], ['reserved'])
 
+    @unittest.skipUnless(HAS_SDK, 'requires an installed Hermes SDK')
     def test_registered_tools_and_skill_use_same_published_names(self):
-        class Capture:
-            def __init__(self):
-                self.tools, self.skills = {}, []
-            def register_tool(self, **kwargs):
-                self.tools[kwargs['name']] = kwargs
-            def register_skill(self, *args, **kwargs):
-                self.skills.append(args)
-        ctx = Capture()
-        plugin.register(ctx)
-        self.assertEqual(set(ctx.tools), {'crux_create', 'crux_inspect', 'crux_evaluate', 'crux_snapshot'})
-        self.assertEqual(ctx.skills[0][0], 'decision-lab')
-        self.assertTrue(Path(ctx.skills[0][1]).is_file())
-        for name, entry in ctx.tools.items():
-            self.assertEqual(entry['schema']['name'], name)
+        tools = {item.name: item for item in plugin.tools}
+        self.assertEqual(set(tools), {'crux_create', 'crux_inspect', 'crux_evaluate', 'crux_snapshot'})
+        for name, entry in tools.items():
+            self.assertEqual(entry.toolset, 'hermes-crux')
             self.assertIn(name, (ROOT / 'skills/decision-lab/SKILL.md').read_text())
-        snapshot = ctx.tools['crux_snapshot']['schema']['parameters']['properties']
+        snapshot = tools['crux_snapshot'].schema['parameters']['properties']
         self.assertIn('enabled_constraint_ids', snapshot)
         self.assertNotIn('evaluation', snapshot)
 
+    @unittest.skipUnless(HAS_SDK, 'requires an installed Hermes SDK')
     def test_inspect_supplied_malformed_id_returns_error_instead_of_listing(self):
-        for bad in ['', [], {}, 0, False]:
-            with self.subTest(id_type=type(bad).__name__):
-                result = json.loads(plugin.json_handler(plugin.inspect)({'study_id': bad}))
-                self.assertIn('error', result)
+        with TestHost(plugin) as host:
+            result = json.loads(host.call_tool('crux_inspect', {'study_id': ''}))
+            self.assertIn('hint', result)
+            for bad in ([], {}, 0, False):
+                with self.subTest(id_type=type(bad).__name__), self.assertRaises(ArgumentError):
+                    host.call_tool('crux_inspect', {'study_id': bad})
 
 
 if __name__ == '__main__':

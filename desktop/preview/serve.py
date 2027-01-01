@@ -2,7 +2,6 @@
 """Serve the actual Crux REST router plus React preview. Requires fastapi, uvicorn."""
 import argparse
 import importlib.util
-import os
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -13,7 +12,7 @@ root = Path(__file__).resolve().parents[2]
 data = args.data_dir.expanduser().resolve()
 if data == (Path.home()/'.hermes').resolve() or (data/'config.yaml').exists() or (data/'auth.json').exists():
     parser.error('Use a new isolated directory, not a configured Hermes profile.')
-os.environ['HERMES_HOME'] = str(data)
+data.mkdir(parents=True, exist_ok=True)
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,7 +21,7 @@ spec = importlib.util.spec_from_file_location('crux_preview_routes',root/'dashbo
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 app = FastAPI(title='Crux isolated preview')
-app.include_router(module.router,prefix='/api/plugins/hermes-crux')
+app.include_router(module.build_router(lambda: data),prefix='/api/plugins/hermes-crux')
 app.mount('/ui',StaticFiles(directory=Path(__file__).resolve().parent),name='ui')
 @app.get('/')
 def index():

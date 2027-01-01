@@ -26,7 +26,7 @@ The analysis runs locally. Moving a slider does not call a model or spend API cr
 
 ## Install from GitHub
 
-Requires Hermes **0.23.0+**. Install the public repository:
+Requires Hermes **1.1.2+**. Install the public repository:
 
 ```sh
 hermes plugins install https://github.com/tony-simons-aiowa/hermes-crux
@@ -37,10 +37,10 @@ For a reproducible installation, append `--ref <full-commit-sha>` to the install
 
 ## Install the release archive
 
-Requires Hermes **0.23.0+**. Extract the archive so `plugin.yaml` is at `<your Hermes profile home>/plugins/hermes-crux/plugin.yaml`. For a new installation in the default profile:
+Requires Hermes **1.1.2+**. Extract the archive so `plugin.yaml` is at `<your Hermes profile home>/plugins/hermes-crux/plugin.yaml`. For a new installation in the default profile:
 
 ```sh
-unzip hermes-crux-0.1.0.zip -d "${HERMES_HOME:-$HOME/.hermes}/plugins"
+unzip hermes-crux-0.1.1.zip -d "${HERMES_HOME:-$HOME/.hermes}/plugins"
 hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-crux" --ci
 hermes plugins enable hermes-crux
 ```
@@ -63,7 +63,9 @@ Assumption ranges are exploration bounds, not probability distributions or confi
 
 ## Architecture and compatibility
 
-Crux is a standalone Hermes plugin targeting released **Hermes 0.23.0 or later**. It uses documented agent tool registration, profile-scoped plugin storage, authenticated plugin REST routes, and the Desktop plugin SDK. Its Python analysis engine uses the standard library. The committed Desktop bundle uses Hermes's React and SDK; end users do not need a frontend build.
+Crux is a standalone Hermes plugin targeting released **Hermes 1.1.2 or later**. It uses the Hermes Python SDK for tools, skill registration, profile storage and change events. The authenticated REST routes and Desktop UI still use each profile's existing `plugin-data/hermes-crux/data.db`; no data migration is needed. Its Python analysis engine uses the standard library. The committed Desktop bundle uses Hermes's React and SDK; end users do not need a frontend build.
+
+Hermes rejects malformed model-tool arguments before Crux runs (for example, a missing `study`, `null` for a string, or a model-supplied `ctx`). These calls return `error_type: invalid_arguments` and cannot write data. Calls that match the published schema but fail Crux's domain checks still return `{error, hint}`. Omission of optional fields keeps the existing behavior.
 
 No core patch, private runtime override, upstream fix, external solver, paid service, or new API key is required. A catalog listing requires the normal catalog review PR; the plugin's functionality does not depend on that PR being merged.
 
